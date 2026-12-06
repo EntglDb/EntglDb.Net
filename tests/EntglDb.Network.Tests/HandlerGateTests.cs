@@ -138,6 +138,90 @@ namespace EntglDb.Network.Tests
             fixture.Echo.Invocations.Should().Be(1);
         }
 
+        [Fact]
+        public async Task Handler_SeesTheNodeIdThatTheAuthenticatorValidated_NotOneFromALaterMessage()
+        {
+            await using var fixture = await GateFixture.StartAsync();
+            using var raw = await RawClient.ConnectAsync(fixture.Port);
+
+            (await raw.HandshakeAsync("node-a", ClusterToken))!.Accepted.Should().BeTrue();
+
+            // The payload claims to be somebody else; only the handshake counts.
+            await raw.SendAsync(EchoRequestType, new HandshakeResponse { NodeId = "node-forged", Accepted = true });
+            var reply = await raw.ReadOrClosedAsync();
+
+            HandshakeResponse.Parser.ParseFrom(reply!.Value.Payload).NodeId.Should().Be("node-a");
+            fixture.Echo.SeenNodeIds.Should().Equal("node-a");
+            fixture.Authenticator.ValidatedNodeIds.Should().Equal("node-a");
+        }
+
+        [Fact]
+        public async Task SecondHandshake_WithValidToken_ReplacesTheIdentity()
+        {
+            await using var fixture = await GateFixture.StartAsync();
+            using var raw = await RawClient.ConnectAsync(fixture.Port);
+
+            (await raw.HandshakeAsync("node-a", ClusterToken))!.Accepted.Should().BeTrue();
+            await raw.SendAsync(EchoRequestType, new HandshakeResponse());
+            (await raw.ReadOrClosedAsync()).Should().NotBeNull();
+
+            (await raw.HandshakeAsync("node-b", ClusterToken))!.Accepted.Should().BeTrue();
+            await raw.SendAsync(EchoRequestType, new HandshakeResponse());
+            (await raw.ReadOrClosedAsync()).Should().NotBeNull();
+
+            fixture.Echo.SeenNodeIds.Should().Equal("node-a", "node-b");
+        }
+
+        [Fact]
+        public async Task SecondHandshake_WithWrongToken_ClosesTheConnection_AndLaterMessagesAreNotDispatched()
+        {
+            await using var fixture = await GateFixture.StartAsync();
+            using var raw = await RawClient.ConnectAsync(fixture.Port);
+
+            (await raw.HandshakeAsync("node-a", ClusterToken))!.Accepted.Should().BeTrue();
+
+            var second = await raw.HandshakeAsync("node-b", "wrong");
+            second.Should().NotBeNull();
+            second!.Accepted.Should().BeFalse();
+
+            try { await raw.SendAsync(EchoRequestType, new HandshakeResponse()); }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException) { }
+
+            (await raw.ReadOrClosedAsync()).Should().BeNull();
+            fixture.Echo.Invocations.Should().Be(0);
+        }
+
+        [Fact]
+        public async Task ConcurrentConnections_EachHandlerCallSeesItsOwnNodeId()
+        {
+            await using var fixture = await GateFixture.StartAsync();
+            using var a = await RawClient.ConnectAsync(fixture.Port);
+            using var b = await RawClient.ConnectAsync(fixture.Port);
+
+            (await a.HandshakeAsync("node-a", ClusterToken))!.Accepted.Should().BeTrue();
+            (await b.HandshakeAsync("node-b", ClusterToken))!.Accepted.Should().BeTrue();
+
+            for (var i = 0; i < 5; i++)
+            {
+                await a.SendAsync(EchoRequestType, new HandshakeResponse());
+                await b.SendAsync(EchoRequestType, new HandshakeResponse());
+
+                var replyA = await a.ReadOrClosedAsync();
+                var replyB = await b.ReadOrClosedAsync();
+
+                HandshakeResponse.Parser.ParseFrom(replyA!.Value.Payload).NodeId.Should().Be("node-a");
+                HandshakeResponse.Parser.ParseFrom(replyB!.Value.Payload).NodeId.Should().Be("node-b");
+            }
+        }
+
+        [Fact]
+        public void ExistingContextImplementations_StillCompile_AndReportNoIdentity()
+        {
+            IMessageHandlerContext context = new BareContext();
+
+            context.AuthenticatedNodeId.Should().BeNull();
+        }
+
         // ---------------------------------------------------------------------------------------------
 
         private sealed class CountingFileProvider : IFileProvider
@@ -163,14 +247,40 @@ namespace EntglDb.Network.Tests
             private int _invocations;
             public int Invocations => Volatile.Read(ref _invocations);
 
+            public ConcurrentQueue<string?> SeenNodeIds { get; } = new();
+
             public int MessageType => EchoRequestType;
 
             public Task<(IMessage? Response, int ResponseType)> HandleAsync(IMessageHandlerContext context)
             {
                 Interlocked.Increment(ref _invocations);
-                IMessage response = new HandshakeResponse { NodeId = "echo" };
+                SeenNodeIds.Enqueue(context.AuthenticatedNodeId);
+                IMessage response = new HandshakeResponse { NodeId = context.AuthenticatedNodeId ?? "<none>" };
                 return Task.FromResult<(IMessage?, int)>((response, EchoResponseType));
             }
+        }
+
+        private sealed class RecordingAuthenticator : IAuthenticator
+        {
+            private readonly ClusterKeyAuthenticator _inner;
+            public ConcurrentQueue<string> ValidatedNodeIds { get; } = new();
+
+            public RecordingAuthenticator(IPeerNodeConfigurationProvider config) => _inner = new ClusterKeyAuthenticator(config);
+
+            public async Task<bool> ValidateAsync(string nodeId, string token)
+            {
+                var ok = await _inner.ValidateAsync(nodeId, token);
+                if (ok) ValidatedNodeIds.Enqueue(nodeId);
+                return ok;
+            }
+        }
+
+        private sealed class BareContext : IMessageHandlerContext
+        {
+            public byte[] Payload => Array.Empty<byte>();
+            public System.Net.EndPoint? RemoteEndPoint => null;
+            public CancellationToken CancellationToken => CancellationToken.None;
+            public Task SendMessageAsync(int type, IMessage message, bool useCompression = false) => Task.CompletedTask;
         }
 
         private sealed class ConfigProvider : IPeerNodeConfigurationProvider
@@ -191,13 +301,15 @@ namespace EntglDb.Network.Tests
             private readonly ServiceProvider _services;
 
             public EchoHandler Echo { get; }
+            public RecordingAuthenticator Authenticator { get; }
             public int Port { get; }
 
-            private GateFixture(TcpSyncServer server, ServiceProvider services, EchoHandler echo, int port)
+            private GateFixture(TcpSyncServer server, ServiceProvider services, EchoHandler echo, RecordingAuthenticator authenticator, int port)
             {
                 _server = server;
                 _services = services;
                 Echo = echo;
+                Authenticator = authenticator;
                 Port = port;
             }
 
@@ -213,17 +325,18 @@ namespace EntglDb.Network.Tests
                 var provider = services.BuildServiceProvider();
 
                 var config = new ConfigProvider();
+                var authenticator = new RecordingAuthenticator(config);
                 var server = new TcpSyncServer(
                     null,
                     config,
                     NullLogger<TcpSyncServer>.Instance,
-                    new ClusterKeyAuthenticator(config),
+                    authenticator,
                     new SecureHandshakeService(),
                     provider.GetServices<INetworkMessageHandler>().ToList());
 
                 await server.Start();
                 var port = server.ListeningPort ?? throw new InvalidOperationException("Server not started");
-                return new GateFixture(server, provider, echo, port);
+                return new GateFixture(server, provider, echo, authenticator, port);
             }
 
             public async ValueTask DisposeAsync()

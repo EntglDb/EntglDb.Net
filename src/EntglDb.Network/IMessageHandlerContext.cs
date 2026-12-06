@@ -22,6 +22,26 @@ public interface IMessageHandlerContext
     EndPoint? RemoteEndPoint { get; }
 
     /// <summary>
+    /// The node id the remote peer presented in the handshake that the <see cref="Security.IAuthenticator"/>
+    /// accepted on this connection. It is fixed by that handshake and never taken from a later message.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The id is what the peer <em>claimed</em> and the authenticator accepted together with its token: with
+    /// the built-in <see cref="Security.ClusterKeyAuthenticator"/> every holder of the cluster token can claim
+    /// any id, so it identifies a peer only as far as your <see cref="Security.IAuthenticator"/> makes it.
+    /// </para>
+    /// <para>
+    /// The sync server never dispatches a message on a connection without an accepted handshake, so inside a
+    /// handler this is never <c>null</c>. It is <c>null</c> only on a context that did not come from the sync
+    /// server (a test double, for instance); a handler that makes access decisions on it should treat
+    /// <c>null</c> as "not authenticated". The member has a default implementation so that existing
+    /// implementations of this interface keep compiling and keep their binary compatibility.
+    /// </para>
+    /// </remarks>
+    string? AuthenticatedNodeId => null;
+
+    /// <summary>
     /// Cancellation token for the operation.
     /// </summary>
     CancellationToken CancellationToken { get; }

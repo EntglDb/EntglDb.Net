@@ -27,6 +27,7 @@ internal class MessageHandlerContext : IMessageHandlerContext
     public bool UseCompression { get; set; }
     public CipherState? CipherState { get; set; }
     public EndPoint? RemoteEndPoint { get; set; }
+    public string? AuthenticatedNodeId { get; set; }
     public CancellationToken CancellationToken { get; set; }
 
     public Task SendMessageAsync(int type, Google.Protobuf.IMessage message, bool useCompression = false)
@@ -364,6 +365,7 @@ internal class TcpSyncServer : ISyncServer
                             UseCompression = useCompression,
                             CipherState = cipherState,
                             RemoteEndPoint = remoteEp,
+                            AuthenticatedNodeId = authenticatedNodeId,
                             CancellationToken = token
                         };
                         (response, resType) = await handler(ctx);
