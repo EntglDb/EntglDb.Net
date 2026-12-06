@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+<a name="2.5.0"></a>
+## [2.5.0](https://www.github.com/EntglDb/EntglDb.Net/releases/tag/v2.5.0) (2026-12-06)
+
+### Security
+
+* **Network:** a peer could use every registered `INetworkMessageHandler` without ever presenting the cluster token. The sync server completes an ECDH key exchange that does not involve the token and then dispatched any incoming message to its handler; only a `HandshakeReq` was checked against `IAuthenticator`, and nothing remembered the outcome. A client that skipped the handshake could therefore read and push oplog entries and snapshots (`EntglDb.Sync`), query node status (`EntglDb.Services.NodeStatus`), list and download files (`EntglDb.Services.FileTransfer`), and call your own handlers - knowing only the address of a node it could reach on the network. `TcpSyncServer` now tracks, per connection, whether a handshake was accepted: any other message before that is not dispatched and the connection is closed without a reply. A rejected handshake still closes the connection. A second `HandshakeReq` on an established connection is validated again from scratch and, if accepted, replaces the node id handlers see (rejected: connection closed). **Upgrade every node that listens for connections** (any app calling `AddEntglDbNetwork`/`AddEntglDbSync`, including ASP.NET hosts); a node on an older version stays exposed no matter what its peers run. Built-in clients (`PeerConnectionPool`, `PeerMessenger`, `TcpPeerClient`) already handshake before sending anything, so nothing needs changing for them; a custom client that sends before handshaking will now be disconnected.
+
+### Features
+
+* **Network:** `IMessageHandlerContext.AuthenticatedNodeId` (`string?`) gives handlers the node id that the `IAuthenticator` accepted in the handshake of the connection the message arrived on, for logging and per-peer authorization. It is never taken from a later message, and inside a handler it is never `null`. It is a default interface member, so existing implementations of `IMessageHandlerContext` and existing handlers compile unchanged. The id is what the peer claimed together with a token your `IAuthenticator` accepted: with the built-in `ClusterKeyAuthenticator`, every holder of the cluster token can claim any id, so use a stricter `IAuthenticator` if you need the id to be proof of identity.
+
 <a name="2.4.0"></a>
 ## [2.4.0](https://www.github.com/EntglDb/EntglDb.Net/releases/tag/v2.4.0) (2026-11-19)
 
