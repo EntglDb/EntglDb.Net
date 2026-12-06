@@ -27,6 +27,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\EntglDb.Network\EntglDb.Network.csproj" />
     <ProjectReference Include="..\..\src\EntglDb.Sync\EntglDb.Sync.csproj" />
+    <ProjectReference Include="..\..\src\EntglDb.Services.FileTransfer\EntglDb.Services.FileTransfer.csproj" />
   </ItemGroup>
 
 </Project>

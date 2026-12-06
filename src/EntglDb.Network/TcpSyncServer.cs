@@ -27,6 +27,7 @@ internal class MessageHandlerContext : IMessageHandlerContext
     public bool UseCompression { get; set; }
     public CipherState? CipherState { get; set; }
     public EndPoint? RemoteEndPoint { get; set; }
+    public string? AuthenticatedNodeId { get; set; }
     public CancellationToken CancellationToken { get; set; }
 
     public Task SendMessageAsync(int type, Google.Protobuf.IMessage message, bool useCompression = false)
@@ -269,6 +270,9 @@ internal class TcpSyncServer : ISyncServer
                 CipherState? cipherState = null;
                 List<string> remoteInterests = new();
 
+                // Set only by an accepted HandshakeReq on THIS connection; nothing a later message says can change it.
+                string? authenticatedNodeId = null;
+
                 // Perform Secure Handshake (if service is available)
                 var config = await _configProvider.GetConfiguration();
                 if (_handshakeService != null)
@@ -301,6 +305,10 @@ internal class TcpSyncServer : ISyncServer
                         var hReq = HandshakeRequest.Parser.ParseFrom(payload);
                         _logger.LogDebug("Received HandshakeReq from Node {NodeId}", hReq.NodeId);
                         
+                        // A repeated handshake is validated from scratch: the connection stays unauthenticated
+                        // until this one is accepted, and a rejection closes it like the first one would.
+                        authenticatedNodeId = null;
+
                         // Track remote peer interests
                         remoteInterests = hReq.InterestingCollections.ToList();
                         
@@ -311,6 +319,8 @@ internal class TcpSyncServer : ISyncServer
                             await protocol.SendMessageAsync(stream, WireHandshakeRes, new HandshakeResponse { NodeId = config.NodeId, Accepted = false }, false, cipherState, token);
                             return;
                         }
+
+                        authenticatedNodeId = hReq.NodeId;
 
                         var hRes = new HandshakeResponse { NodeId = config.NodeId, Accepted = true };
                         
@@ -333,6 +343,15 @@ internal class TcpSyncServer : ISyncServer
                         continue;
                     }
 
+                    // The ECDH exchange above does not involve the cluster token, so completing it proves nothing:
+                    // until the authenticator has accepted a HandshakeReq, no handler may see anything. Closing
+                    // without a reply keeps an unauthenticated peer from learning which message types exist.
+                    if (authenticatedNodeId == null)
+                    {
+                        _logger.LogWarning("Message type {MessageType} from {Endpoint} before an accepted handshake; closing connection", type, remoteEp);
+                        break;
+                    }
+
                     IMessage? response = null;
                     int resType = WireUnknown;
 
@@ -346,6 +365,7 @@ internal class TcpSyncServer : ISyncServer
                             UseCompression = useCompression,
                             CipherState = cipherState,
                             RemoteEndPoint = remoteEp,
+                            AuthenticatedNodeId = authenticatedNodeId,
                             CancellationToken = token
                         };
                         (response, resType) = await handler(ctx);
